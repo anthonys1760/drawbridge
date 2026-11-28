@@ -30,8 +30,11 @@ export interface ApprovalResolution {
   channel?: ApprovalChannel;
   by?: string;
   eventId?: string;
-  /** Set when the kill switch denies a held call. */
-  cause?: "pause";
+  /**
+   * `pause` is the kill switch. `cancelled` is a client cancel or a
+   * connection close while the call was still held.
+   */
+  cause?: "pause" | "cancelled";
 }
 
 interface Slot {
@@ -153,6 +156,16 @@ export class ApprovalHub {
       return (slot.committing ?? Promise.resolve()).then(() => slot.resolution as ApprovalResolution);
     }
     return new Promise((resolve) => slot.waiters.push(resolve));
+  }
+
+  /**
+   * Deny every call that is still waiting, and wait until those audit
+   * writes finish. A second call for an id that already resolved is a no-op.
+   */
+  async denyOutstanding(resolution: Omit<ApprovalResolution, "action">): Promise<void> {
+    const ids = this.list().map((view) => view.id);
+    await Promise.all(ids.map((id) => this.decide(id, { action: "deny", ...resolution })));
+    await Promise.all([...this.slots.values()].map((slot) => slot.committing ?? Promise.resolve()));
   }
 
   close(): void {

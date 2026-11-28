@@ -85,6 +85,34 @@ describe("handleToolCall", () => {
     expect(verifyAuditJsonl(log).ok).toBe(true);
   });
 
+  it("denies a held call when the request is aborted, and a later approve does not forward", async () => {
+    const pool = new FakePool();
+    const { deps, path, close } = await depsWith(pool, approvingPolicy(() => "2099-01-01T00:00:00.000Z"));
+    const controller = new AbortController();
+    const pending = handleToolCall(
+      deps,
+      { name: "notes__echo", args: { message: "hold" }, client: { name: "unit" } },
+      { signal: controller.signal },
+    );
+    const id = await waitForPending(deps.approvals);
+    controller.abort();
+    const result = await pending;
+    expect(text(result)).toBe("Blocked by policy");
+    expect(pool.calls).toHaveLength(0);
+    expect(await deps.approvals.decide(id, { action: "approve", channel: "cli", by: "cli" })).toBe(false);
+    await close();
+
+    const log = await import("node:fs/promises").then((fs) => fs.readFile(path, "utf8"));
+    const events = log
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { decision?: string; reason?: string });
+    expect(events.some((event) => event.decision === "approve_pending")).toBe(true);
+    expect(events.some((event) => event.decision === "denied_by_human" && event.reason?.includes("cancelled"))).toBe(true);
+    expect(events.some((event) => event.decision === "approved")).toBe(false);
+    expect(verifyAuditJsonl(log).ok).toBe(true);
+  });
+
   it("denies a held call when expiresAt passes, and a second call is held again", async () => {
     const pool = new FakePool();
     let calls = 0;

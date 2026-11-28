@@ -26,7 +26,20 @@ const EXPECTED = {
 };
 
 const check = process.argv.includes("--check");
+const era = selectedEra();
+process.env.DRAWBRIDGE_ATTACK_ERA = era;
 const node = process.execPath;
+
+function selectedEra() {
+  const index = process.argv.indexOf("--era");
+  const fromFlag = index >= 0 ? process.argv[index + 1] : undefined;
+  const value = fromFlag ?? process.env.DRAWBRIDGE_ATTACK_ERA ?? "modern";
+  if (value !== "modern" && value !== "legacy") {
+    process.stderr.write("attacks: --era must be modern or legacy\n");
+    process.exit(1);
+  }
+  return value;
+}
 
 function notesAndMail() {
   return `version: 1
@@ -423,7 +436,10 @@ const sampleProblems = await checkSamples().catch((error) => [
   error instanceof Error ? error.message : String(error),
 ]);
 
-if (check) {
+process.stderr.write(`attacks: era ${era}\n`);
+if (era === "legacy") {
+  process.stderr.write("attacks: legacy run does not rewrite docs/attack-results.md or docs/attack-results.json\n");
+} else if (check) {
   const previousMarkdown = await readFile(markdownPath, "utf8").catch(() => "");
   const previousJson = await readFile(jsonPath, "utf8").catch(() => "");
   if (previousMarkdown !== markdown || previousJson !== json) {

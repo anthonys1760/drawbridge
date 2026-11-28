@@ -34,9 +34,9 @@ To serve the gateway yourself:
 node packages/gateway/dist/cli.js serve --config examples/drawbridge.yaml
 ```
 
-That process speaks MCP **2026-07-28** on stdio and spawns the demo notes and mail servers in `examples/demo-upstream`. A client sees `notes__read`, `notes__echo`, and `mail__send`. Logs go to stderr. Stdout is the protocol stream. The scanner runs in wrap mode: a hit string comes back between `<<untrusted>>` and `<<end untrusted>>`, the session is tainted, and the next `mail__send` is held.
+That process speaks MCP **2026-07-28** on stdio, and also **2025-11-25** / **2025-06-18** (and older SDK-supported legacy versions) for clients that open with `initialize`. It spawns the demo notes and mail servers in `examples/demo-upstream`. A client sees `notes__read`, `notes__echo`, and `mail__send`. Logs go to stderr. Stdout is the protocol stream. The scanner runs in wrap mode: a hit string comes back between `<<untrusted>>` and `<<end untrusted>>`, the session is tainted, and the next `mail__send` is held.
 
-A 2025 client that opens with `initialize` is rejected. Point a 2026-07-28 client at the command, or use the SDK the way the end-to-end test does (`versionNegotiation: { mode: { pin: "2026-07-28" } }`).
+Which clients work: Claude Code (>= 2.1.292) speaks 2026-07-28 (`server/discover`), so it takes the modern path. Claude Desktop (local stdio last measured on 2025-11-25), VS Code Copilot Chat (1.132/1.140), and other clients that open with `initialize` speak a 2025-era handshake, so they take the legacy path. `serve --legacy reject` answers `initialize` with an error that names the supported modern versions and keeps serving 2026-07-28. A 2026-07-28 SDK client pins that revision with `versionNegotiation: { mode: { pin: "2026-07-28" } }`. A 2025 SDK client uses `versionNegotiation: { mode: "legacy" }`.
 
 ```json
 {
@@ -104,7 +104,7 @@ upstreams:
 - A credential is a `secrets` entry. That is the supported path. The value is `env:NAME` or `file:PATH`. An inline value refuses startup, and the error does not repeat it. Stdio secrets are injected into that process's environment. HTTP secrets are sent only as that upstream's headers. One upstream never receives another's secrets. A credential-shaped literal in `env` or `headers` (Authorization, a Bearer value, `*_TOKEN`, `*_KEY`, `*_SECRET`, or password) prints a startup warning and does not print the value.
 - Stdio upstreams receive a short safe environment (`PATH`, `HOME`, and the other SDK defaults) plus the keys in `env` and `secrets`. The rest of the gateway's environment is not copied across.
 - `auth` and `secretRef` still refuse startup. Client arguments named like a token or an authorization header are stripped before the forward and stored as `[REDACTED]`.
-- `scanner.mode` is `block`, `warn`, or `wrap` (the example uses `wrap`). `approval.timeoutSeconds` sets `expiresAt` on a pending call (default 120). High-risk outbound tools skip in-client elicitation and wait on the dashboard or the CLI.
+- `scanner.mode` is `block`, `warn`, or `wrap` (the example uses `wrap`). `approval.timeoutSeconds` sets `expiresAt` on a pending call (default 120). High-risk outbound tools, and every held call on a 2025 `initialize` connection, skip in-client elicitation and wait on the dashboard or the CLI.
 - `pinTools: true` requires `drawbridge pin --config <file>` first (default pin path `drawbridge.pins.json`). `drawbridge pin update --config <file>` rewrites it. A changed definition is denied, or held when `onPinMismatch` is `approve`.
 
 Rules are first-match-wins, in file order. For `tools/call`:
@@ -126,7 +126,7 @@ Session taint starts untainted. A tool result from an untrusted upstream marks i
 
 ```mermaid
 flowchart TD
-  client["Agent / MCP client"] --> front["Client transport: stdio, 2026-07-28"]
+  client["Agent / MCP client"] --> front["Client transport: stdio, 2026-07-28 and 2025 initialize"]
   front --> policy["preCall hook"]
   policy --> audit["Audit log: hash-chained JSONL"]
   policy --> router["Upstream router"]
@@ -139,7 +139,7 @@ flowchart TD
 For `tools/call` the order is:
 
 1. Split `upstream__tool`. An unknown name is denied and audited. Nothing is forwarded.
-2. `PolicyEngine.preCall`. A throw is a deny. Only `allow` and `approved` continue. `approve` writes `approve_pending` (with `expiresAt`) and waits. A person approves or denies that one call from elicitation (when the client supports it and the tool is not high-risk), `drawbridge approvals`, or the local dashboard. A timeout writes `timeout`. The decision links with `approval.pendingId` and does not repeat scanner hits. An approval forwards once; the outcome's `intentId` is the decision id.
+2. `PolicyEngine.preCall`. A throw is a deny. Only `allow` and `approved` continue. `approve` writes `approve_pending` (with `expiresAt`) and waits. A person approves or denies that one call from elicitation (when the client supports it, the connection is 2026-07-28, and the tool is not high-risk), `drawbridge approvals`, or the local dashboard. A 2025 `initialize` connection always waits on the dashboard or the CLI. A timeout writes `timeout`. The decision links with `approval.pendingId` and does not repeat scanner hits. An approval forwards once; the outcome's `intentId` is the decision id. Cancelling the request, or closing the connection, denies a call that is still waiting. It is not forwarded later.
 3. Append an intent record and fsync it. If that write fails, the call is denied and not forwarded.
 4. Forward the raw arguments to that upstream. Drawbridge's own client identity is what the upstream sees.
 5. `PolicyEngine.postResult`. A throw withholds the payload.
@@ -147,7 +147,7 @@ For `tools/call` the order is:
 
 `tools/list` does the same per upstream and returns one page. A failed upstream list fails the whole list, so the catalog is never silently partial. `ping` is answered locally by the SDK. Resources, prompts, and completions are not aggregated.
 
-The gateway keeps a session id (a ULID) for the process. That is the stdio client's session. Records store the session taint policy evaluated. It starts untainted.
+The gateway keeps a session id (a ULID) for the process. One gateway process serves one client connection. The session id and taint state are process-wide, not per connection. Records store the session taint policy evaluated. It starts untainted.
 
 ## Audit schema
 
@@ -229,7 +229,11 @@ Read [docs/threat-model.md](docs/threat-model.md) before you point Drawbridge at
 - The audit store is JSONL only. The replay reads a log you already have. The local dashboard is the approval UI, not a log browser.
 - Redaction is a small set of key names and patterns.
 - If the outcome record cannot be written, the client does not receive the payload. An upstream side effect may already have happened.
-- The official SDK's stdio client probes `server/discover` on a short-lived extra process. That probe starts a gateway process, which connects upstreams and then exits. Client-facing legacy `initialize` support is a later milestone.
-- CI runs `pnpm check` and `pnpm attacks -- --check`. MCP Inspector runs and release provenance are not wired up yet. The v0.1 notes are a draft and this commit is not tagged.
+- The official SDK's stdio client probes `server/discover` on a short-lived extra process. That probe starts a gateway process, which connects upstreams and then exits.
+- Legacy connections use the dashboard or `drawbridge approvals` only. There is no in-client elicitation on that path, so the agent cannot approve its own call inside the protocol.
+- One gateway process serves one client connection. Session id and taint are process-wide.
+- The client-facing transport is stdio only. There is no Streamable HTTP front end.
+- A `tools/call` that is waiting for approval is denied when the client sends `notifications/cancelled` or the connection closes. Both eras use the request abort signal (`ctx.mcpReq.signal` on SDK 2.4.0). Shutdown denies anything still held. The audit decision is `denied_by_human`. A later approve does not forward the call.
+- CI runs `pnpm check`, `pnpm attacks -- --check`, and `pnpm run attacks:legacy`. MCP Inspector runs and release provenance are not wired up yet. The v0.1 notes are a draft and this commit is not tagged.
 
 Copyright 2026 Anthony. Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The stdio gateway serves 2025-era clients that open with `initialize` (2025-11-25, 2025-06-18, and the older versions the SDK negotiates) through the same policy, audit, approval, and kill switch as 2026-07-28. `drawbridge serve --legacy reject` stays modern-only.
+- A held `tools/call` is denied when the client cancels it or the connection closes, on both eras. A later approve does not forward it.
+
 ## 0.1.0 — draft
 
 Not tagged and not published. The package version stays `0.0.0` until that tag exists.
