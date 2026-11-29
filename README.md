@@ -1,12 +1,10 @@
-# Drawbridge
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/drawbridge-lockup-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/brand/drawbridge-lockup-light.svg" />
     <img
       src="docs/brand/drawbridge-lockup-dark.svg"
-      alt="Drawbridge: an MCP gateway that treats every tool result as untrusted, and asks you before an agent sends anything out."
+      alt="Drawbridge"
       width="420" />
   </picture>
 </p>
