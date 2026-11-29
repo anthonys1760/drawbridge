@@ -20,14 +20,27 @@ export interface ServeOptions {
   policy?: PolicyEngine;
   /** Override the process session id. Tests use this; production mints a ULID. */
   sessionId?: string;
+  /**
+   * `serve` (default) accepts a 2025 `initialize` handshake on this process.
+   * `reject` answers it with the SDK's unsupported-protocol-version error
+   * and keeps serving 2026-07-28 requests.
+   */
+  legacy?: "serve" | "reject";
 }
 
 /**
  * Connect upstreams in the background so `server/discover` is not blocked by
  * slow stdio or HTTP handshakes, open the audit log first (a broken chain
- * refuses to start), then serve stdio for 2026-07-28 clients only.
+ * refuses to start), then serve stdio. The default factory serves both
+ * 2026-07-28 and 2025-era `initialize` clients. A `server/discover` probe
+ * does not pin the connection; a later `initialize` builds another instance
+ * from the same factory, so the factory stays free of I/O.
+ *
+ * One process serves one client connection. The session id and taint state
+ * are process-wide, not per connection.
  */
 export async function serveConfig(config: DrawbridgeConfig, options: ServeOptions = {}): Promise<void> {
+  const legacy = options.legacy ?? "serve";
   for (const warning of credentialLiteralWarnings(config.upstreams)) console.error(warning);
   const sessionId = options.sessionId ?? ulid();
   const audit = await JsonlAuditLog.open(config.audit.path);
@@ -122,36 +135,39 @@ export async function serveConfig(config: DrawbridgeConfig, options: ServeOption
   console.error(`drawbridge ${sessionId}`);
   console.error(`drawbridge audit log ${config.audit.path}`);
   console.error(`drawbridge dashboard ${approvalServer.url}`);
-  console.error("drawbridge listening on stdio (MCP 2026-07-28; legacy initialize is rejected)");
-
-  const handle = serveStdio(
-    () =>
-      createGatewayServer({
-        sessionId,
-        policy,
-        audit,
-        pool: () => ready,
-        approvals,
-        refreshPause,
-        approval: {
-          channels: config.approval.channels,
-          highRisk: config.approval.highRisk,
-          timeoutSeconds: config.approval.timeoutSeconds,
-        },
-      }),
-    {
-      legacy: "reject",
-      onerror: (error) => {
-        console.error(`drawbridge: ${error.message}`);
-      },
-    },
+  console.error(
+    `drawbridge listening on stdio (MCP 2026-07-28; 2025 initialize clients: ${legacy === "reject" ? "rejected" : "served"})`,
   );
+
+  const gatewayDeps = {
+    sessionId,
+    policy,
+    audit,
+    pool: () => ready,
+    approvals,
+    refreshPause,
+    approval: {
+      channels: config.approval.channels,
+      highRisk: config.approval.highRisk,
+      timeoutSeconds: config.approval.timeoutSeconds,
+    },
+  };
+  const handle = serveStdio((ctx) => createGatewayServer(gatewayDeps, ctx), {
+    legacy,
+    onerror: (error) => {
+      console.error(`drawbridge: ${error.message}`);
+    },
+  });
 
   let shuttingDown = false;
   async function shutdown(code: number): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     closed = true;
+    // A dropped connection aborts in-flight requests. Deny anything still
+    // held so a later approve cannot forward it. The request signal does
+    // the same deny when the SDK delivers one.
+    await approvals.denyOutstanding({ cause: "cancelled" }).catch(() => undefined);
     await handle.close().catch(() => undefined);
     await connecting.catch(() => undefined);
     await pool?.close().catch(() => undefined);

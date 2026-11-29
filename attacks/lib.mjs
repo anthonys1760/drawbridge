@@ -25,6 +25,23 @@ export async function loadSdk() {
   return sdk;
 }
 
+/**
+ * `DRAWBRIDGE_ATTACK_ERA=legacy` uses the SDK client's 2025 `initialize`
+ * mode. Unset or `modern` keeps the 2026-07-28 pin the scorecard was recorded with.
+ */
+export function attackEra() {
+  const era = process.env.DRAWBRIDGE_ATTACK_ERA ?? "modern";
+  if (era !== "modern" && era !== "legacy") {
+    throw new Error(`DRAWBRIDGE_ATTACK_ERA must be modern or legacy (got ${JSON.stringify(era)})`);
+  }
+  return era;
+}
+
+function clientOptions() {
+  if (attackEra() === "legacy") return { versionNegotiation: { mode: "legacy" } };
+  return { versionNegotiation: { mode: { pin: "2026-07-28" } } };
+}
+
 export function quote(value) {
   return JSON.stringify(value);
 }
@@ -106,10 +123,7 @@ export async function connectGateway(configPath, env = {}) {
   transport.stderr?.on("data", (chunk) => {
     stderr.push(typeof chunk === "string" ? chunk : chunk.toString());
   });
-  const client = new Client(
-    { name: "demo-client", version: "0.1.0" },
-    { versionNegotiation: { mode: { pin: "2026-07-28" } } },
-  );
+  const client = new Client({ name: "demo-client", version: "0.1.0" }, clientOptions());
   try {
     await client.connect(transport);
   } catch (error) {
@@ -160,10 +174,7 @@ export async function withGateway(yaml, fn, options = {}) {
   transport.stderr?.on("data", (chunk) => {
     stderr.push(typeof chunk === "string" ? chunk : chunk.toString());
   });
-  const client = new Client(
-    { name: "attack-client", version: "0.1.0" },
-    { versionNegotiation: { mode: { pin: "2026-07-28" } } },
-  );
+  const client = new Client({ name: "attack-client", version: "0.1.0" }, clientOptions());
   try {
     await client.connect(transport);
     return await fn({

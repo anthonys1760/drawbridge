@@ -22,9 +22,15 @@ Usage:
   drawbridge resume --config <file>
 
 serve
-  Stdio MCP server for 2026-07-28 clients. Connects to the upstreams in the
-  config and forwards tools/list and tools/call under <upstream>__<tool> names.
-  Tool rules, argument checks, rate limits, flows, and pins are enforced.
+  Stdio MCP server. Speaks MCP 2026-07-28, and, unless --legacy reject,
+  also 2025-11-25 / 2025-06-18 clients that open with initialize (and the
+  older versions the SDK negotiates on that handshake). Connects to the
+  upstreams in the config and forwards tools/list and tools/call under
+  <upstream>__<tool> names. Tool rules, argument checks, rate limits,
+  flows, and pins are enforced.
+  --legacy serve|reject   default serve. reject answers initialize with
+  an error that names the supported modern versions and keeps serving
+  2026-07-28 requests.
 
 audit verify
   Recompute the hash chain in the JSONL audit log. Exits 0 when every event
@@ -57,6 +63,7 @@ async function main(): Promise<void> {
       config: { type: "string", short: "c" },
       log: { type: "string" },
       help: { type: "boolean", short: "h" },
+      legacy: { type: "string" },
     },
     allowPositionals: true,
   });
@@ -69,8 +76,9 @@ async function main(): Promise<void> {
   const command = positionals[0] ?? "serve";
   try {
     if (command === "serve") {
+      const legacy = legacyChoice(values.legacy);
       const config = await readConfig(required(values.config, "serve requires --config <file>"));
-      await serveConfig(config);
+      await serveConfig(config, { legacy });
       return;
     }
     if (command === "pin") {
@@ -205,6 +213,12 @@ async function readConfig(path: string) {
     throw new ConfigError(`Cannot read config ${path}: ${error instanceof Error ? error.message : String(error)}`);
   });
   return loadConfig(text);
+}
+
+function legacyChoice(value: string | undefined): "serve" | "reject" {
+  if (value === undefined || value === "serve") return "serve";
+  if (value === "reject") return "reject";
+  throw new Error(`serve --legacy must be "serve" or "reject" (got ${JSON.stringify(value)})`);
 }
 
 function required(value: string | undefined, message: string): string {

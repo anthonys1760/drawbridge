@@ -22,7 +22,7 @@ import {
 } from "@drawbridge/core";
 import { inputRequired, inputResponse, type CallToolResult } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { ApprovalHub, type ApprovalChannel, type PendingView } from "./approvals.js";
+import { ApprovalHub, type ApprovalChannel, type ApprovalResolution, type PendingView } from "./approvals.js";
 import type { CatalogTool, JsonObjectSchema, UpstreamPool } from "./upstreams.js";
 
 const BLOCKED = "Blocked by policy";
@@ -56,6 +56,12 @@ export interface ToolCallContext {
   inputResponses?: Record<string, unknown>;
   /** True when the client declared the elicitation capability. */
   elicitation?: boolean;
+  /**
+   * Aborted when the client cancels this request or the connection closes.
+   * A held call is denied and is not forwarded later. Both eras pass this
+   * through; legacy phase 1 does not elicit.
+   */
+  signal?: AbortSignal;
 }
 
 export interface ListedTool {
@@ -360,13 +366,24 @@ async function holdForApproval(
   const view = pendingView(pending.event);
   const elicit = canElicit(deps, input.name, ctx);
   deps.approvals.open(view, elicit ? "retry" : "inline", (resolution) => commitDecision(deps, base, pending.event, resolution));
+  if (ctx.signal?.aborted) {
+    await denyCancelled(deps, view.id);
+    return textError(BLOCKED);
+  }
   if (elicit) {
     return elicitAgain(deps, view, pre.reason);
   }
-  const resolution = await deps.approvals.wait(view.id);
-  if (resolution.action !== "approve") return textError(resolution.cause === "pause" ? "All calls paused" : BLOCKED);
+  const resolution = await waitForDecision(deps, view.id, ctx.signal);
+  if (resolution.action !== "approve" || ctx.signal?.aborted) {
+    if (ctx.signal?.aborted) await denyCancelled(deps, view.id);
+    const current = deps.approvals.resolution(view.id);
+    if (current?.action !== "approve") {
+      return textError(current?.cause === "pause" ? "All calls paused" : BLOCKED);
+    }
+  }
   await syncPause(deps);
   if (deps.approvals.paused) return textError("All calls paused");
+  if (ctx.signal?.aborted) return textError(BLOCKED);
   if (!deps.approvals.claim(view.id)) return textError(BLOCKED);
   return forwardApproved(deps, pool, base, resolution.eventId ?? view.id, input);
 }
@@ -431,6 +448,41 @@ function canElicit(deps: GatewayDeps, tool: string, ctx: ToolCallContext): boole
   return true;
 }
 
+async function denyCancelled(deps: GatewayDeps, id: string): Promise<ApprovalResolution> {
+  await deps.approvals.decide(id, { action: "deny", cause: "cancelled" });
+  return deps.approvals.resolution(id) ?? { action: "deny", cause: "cancelled" };
+}
+
+/**
+ * Wait for a person, or deny when the request is cancelled. The abort
+ * listener resolves the same slot `wait` is parked on, so a later approve
+ * finds the call already decided.
+ */
+function waitForDecision(deps: GatewayDeps, id: string, signal?: AbortSignal): Promise<ApprovalResolution> {
+  if (!signal) return deps.approvals.wait(id);
+  if (signal.aborted) return denyCancelled(deps, id);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (resolution: ApprovalResolution) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolve(resolution);
+    };
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      reject(error instanceof Error ? error : new Error(String(error)));
+    };
+    const onAbort = () => {
+      void denyCancelled(deps, id).then(finish, fail);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    deps.approvals.wait(id).then(finish, fail);
+  });
+}
+
 function elicitationChoice(responses: Record<string, unknown> | undefined): "approve" | "deny" | undefined {
   const parsed = inputResponse(responses, "approval");
   if (parsed.kind !== "elicit") return undefined;
@@ -444,12 +496,7 @@ async function commitDecision(
   deps: GatewayDeps,
   base: NewAuditEvent,
   pending: AuditEvent,
-  resolution: {
-    action: "approve" | "deny" | "timeout";
-    channel?: "elicitation" | "dashboard" | "cli";
-    by?: string;
-    cause?: "pause";
-  },
+  resolution: ApprovalResolution,
 ): Promise<string | undefined> {
   const decision = resolution.action === "approve" ? "approved" : resolution.action === "deny" ? "denied_by_human" : "timeout";
   const reason =
@@ -458,12 +505,14 @@ async function commitDecision(
       : decision === "timeout"
         ? "Timed out, so Drawbridge denied it"
         : resolution.cause === "pause"
-      ? "All calls paused, so Drawbridge denied it"
-      : resolution.channel === "cli"
-        ? "Denied from the CLI"
-        : resolution.channel === "elicitation"
-          ? "Denied in the client"
-          : "Denied by you on the dashboard";
+          ? "All calls paused, so Drawbridge denied it"
+          : resolution.cause === "cancelled"
+            ? "The client cancelled the call, so Drawbridge denied it"
+            : resolution.channel === "cli"
+              ? "Denied from the CLI"
+              : resolution.channel === "elicitation"
+                ? "Denied in the client"
+                : "Denied by you on the dashboard";
   const latencyMs = Math.max(0, Date.now() - Date.parse(pending.ts));
   const written = await appendQuiet(deps.audit, {
     ...base,

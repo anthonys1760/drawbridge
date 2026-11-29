@@ -92,6 +92,19 @@ An operator needs every new call to stop, including ones already waiting, and th
 
 The gateway reads the file before it accepts a call, and again before every `tools/list` and `tools/call` (`packages/gateway/src/serve.ts`, `packages/gateway/src/dispatch.ts`). A pause written during startup, or written straight to the file, denies the next call with `All calls paused` and `ruleId: kill:paused` even when the approvals socket never saw it. When pause is applied through the socket, calls that are already waiting are denied with `All calls paused, so Drawbridge denied it`. A restart stays paused until `drawbridge resume`. An unreadable pause file fail-closes: the gateway stays paused.
 
+### Legacy initialize clients
+
+A client that opens with `initialize` (2025-11-25, 2025-06-18, and the older versions the installed SDK negotiates on that handshake) is served by the same `tools/list` and `tools/call` path as a 2026-07-28 client (`packages/gateway/src/dispatch.ts`). Policy, the scanner, taint, the audit chain, approvals, and the kill switch do not fork by era.
+
+What differs:
+
+- Client identity comes from `initialize` `clientInfo` (`server.getClientVersion()` at request time). That name and version are self-reported and untrusted. They are stored on the audit event and are not an authorization decision. A missing identity is recorded as `{}` and the call is still policy-checked. A throw while reading it, or a request before `initialize`, is an error and is not forwarded.
+- In-client elicitation is off on this path. A held call waits on the dashboard or `drawbridge approvals`. The agent cannot approve its own call inside the protocol.
+- Cancelling the request (`notifications/cancelled`) or closing the connection denies a held call. The audit decision is `denied_by_human`. It is not forwarded later. The same abort signal covers a 2026-07-28 call that is waiting inline.
+- One gateway process serves one client connection. The session id and taint state are per process, the same as the modern path.
+
+`drawbridge serve --legacy reject` refuses `initialize` and the error lists the supported modern versions. A later 2026-07-28 request on that process is still served.
+
 ## Out of scope
 
 - A malicious operator. Anyone who can edit the config, read the secret file, or attach a debugger to the gateway process can take the credentials.

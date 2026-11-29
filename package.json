@@ -16,6 +16,7 @@
     "test": "pnpm build && vitest run",
     "check": "pnpm test && pnpm typecheck && pnpm lint && node scripts/scan-secrets.mjs",
     "attacks": "pnpm build && node attacks/run.mjs",
+    "attacks:legacy": "pnpm build && node attacks/run.mjs --era legacy --check",
     "demo": "node examples/demo.mjs"
   },
   "devDependencies": {
